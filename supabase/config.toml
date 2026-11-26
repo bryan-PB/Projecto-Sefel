@@ -1,0 +1,10 @@
+# Funciones públicas verifican su propia autenticación/antibot;
+# funciones internas verifican secreto de servidor o JWT de usuario.
+[functions.submit-request]
+verify_jwt = false
+[functions.project-access]
+verify_jwt = false
+[functions.admin-project-code]
+verify_jwt = false
+[functions.mail-worker]
+verify_jwt = false

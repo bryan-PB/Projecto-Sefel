@@ -1,0 +1,91 @@
+import {createClient} from 'npm:@supabase/supabase-js@2';
+import {json,getCors,isAllowedOrigin,getAdminClient,validateRequest,rutNormalized,sniffMime,MAX_FILE,MAX_TOTAL,keyedHash,safeName} from '../_shared/core.ts';
+
+Deno.serve(async(req)=>{
+ const cors=getCors(req);
+ if(req.method==='OPTIONS') return new Response(null,{status:204,headers:cors});
+ if(req.method!=='POST') return json({error:'Método no permitido'},405,cors);
+ if(!isAllowedOrigin(req)) return json({error:'Origen no autorizado'},403,cors);
+ const storagePaths=[];
+ let admin=null;
+ try {
+  if((Deno.env.get('ACCESS_HASH_SECRET')||'').length<32) return json({error:'Servidor sin configurar'},503,cors);
+  if(Deno.env.get('REQUIRE_TURNSTILE')!=='true'||!Deno.env.get('TURNSTILE_SECRET')) return json({error:'Protección anti-bots pendiente de configurar'},503,cors);
+  admin=getAdminClient(createClient);
+  const form=await req.formData();
+  const data={
+   nombre:String(form.get('nombre')||''),correo:String(form.get('correo')||'').toLowerCase().trim(),
+   telefono:String(form.get('telefono')||''),servicio:String(form.get('servicio')||''),
+   comuna:String(form.get('comuna')||''),descripcion:String(form.get('descripcion')||''),
+   corporativo:form.get('corporativo')==='true',rut_empresa:String(form.get('rut_empresa')||''),
+   razon_social:String(form.get('razon_social')||''),orden_compra:String(form.get('orden_compra')||''),
+   centro_costo:String(form.get('centro_costo')||''),urgente:form.get('urgente')==='true',
+   acepta_correo:form.get('acepta_correo')==='true',acepta_datos:form.get('acepta_datos')==='true'
+  };
+  const errs=validateRequest(data);
+  if(Object.keys(errs).length) return json({error:'Revisa los campos',fields:errs},422,cors);
+  const files=form.getAll('archivos');
+  if(files.length>3) return json({error:'Se permiten máximo 3 adjuntos por solicitud.'},422,cors);
+  let total=0;
+  const pending=[];
+  for(const file of files){
+   if(!(file instanceof File)) return json({error:'Adjunto no válido.'},422,cors);
+   total+=file.size;
+   if(file.size===0||file.size>MAX_FILE) return json({error:`${safeName(file.name)}: máximo 10 MB por archivo.`},422,cors);
+   if(total>MAX_TOTAL) return json({error:'Máximo 18 MB sumando todos los archivos.'},422,cors);
+   const mime=sniffMime(new Uint8Array(await file.slice(0,16).arrayBuffer()));
+   if(!mime) return json({error:`${safeName(file.name)}: solo JPG, PNG o PDF reales.`},422,cors);
+   pending.push({file,mime});
+  }
+  // Obligatorio incluso en localhost; la función pública nunca debe quedar sin CAPTCHA.
+  {
+   const secret=Deno.env.get('TURNSTILE_SECRET');
+   if(!secret) return json({error:'CAPTCHA sin configurar en el servidor.'},503,cors);
+   const check=await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify',{
+    method:'POST',body:new URLSearchParams({secret,response:String(form.get('turnstile_token')||''),remoteip:req.headers.get('cf-connecting-ip')||''})
+   });
+   const result=await check.json();
+   if(!result.success) return json({error:'Verificación anti-bots fallida. Vuelve a intentarlo.'},403,cors);
+  }
+  const ipHash=await keyedHash(Deno.env.get('ACCESS_HASH_SECRET')!,`solicitud:${req.headers.get('cf-connecting-ip')||req.headers.get('x-real-ip')||req.headers.get('x-forwarded-for')?.split(',')[0]||'unknown'}`);
+  const {data:allowed,error:limitError}=await admin.rpc('check_and_record_submission',{p_ip_hash:ipHash});
+  if(limitError) throw limitError;
+  if(!allowed) return json({error:'Límite de solicitudes alcanzado. Intenta dentro de una hora.'},429,cors);
+  const id=crypto.randomUUID();
+  const attached=[];
+  for(const {file,mime} of pending){
+   const ext=mime==='image/jpeg'?'jpg':mime==='image/png'?'png':'pdf';
+   const path=`solicitudes/${id}/${crypto.randomUUID()}.${ext}`;
+   const {error}=await admin.storage.from('adjuntos').upload(path,file,{contentType:mime,upsert:false});
+   if(error) throw new Error('No fue posible guardar uno de los archivos adjuntos.');
+   storagePaths.push(path);
+   attached.push({nombre_original:safeName(file.name),ruta_storage:path,tipo_mime:mime,tamano_bytes:file.size});
+  }
+  const {data:record,error:saveError}=await admin.rpc('create_request_v4',{
+   p_id:id,p_nombre:data.nombre,p_correo:data.correo,p_telefono:data.telefono,
+   p_empresa_rut:data.corporativo?rutNormalized(data.rut_empresa):null,
+   p_razon_social:data.corporativo?data.razon_social.trim():null,p_acepta_correo:data.acepta_correo,
+   p_servicio:data.servicio,p_comuna:data.comuna,p_descripcion:data.descripcion,p_urgente:data.urgente,
+   p_orden_compra:data.corporativo?data.orden_compra:null,
+   p_centro_costo:data.corporativo?data.centro_costo:null,
+   p_archivos:attached,p_admin_email:Deno.env.get('ADMIN_EMAIL')||null
+  });
+  if(saveError) throw saveError;
+  // Se responde SOLO tras guardar en PostgreSQL; el correo nunca bloquea una solicitud.
+  // Se registra como pendiente y mail-worker lo procesa/reintenta.
+  const workerUrl=`${Deno.env.get('SUPABASE_URL')}/functions/v1/mail-worker`;
+  const internalSecret=Deno.env.get('MAIL_DISPATCH_SECRET');
+  if(internalSecret){
+   const task=fetch(workerUrl,{method:'POST',headers:{'x-internal-secret':internalSecret,'content-type':'application/json'},body:'{}'}).catch(()=>{});
+   // waitUntil habilita envío diferido compatible con Supabase Edge Functions.
+   const runtime=(globalThis as unknown as {EdgeRuntime?:{waitUntil:(p:Promise<unknown>)=>void}}).EdgeRuntime;
+   if(runtime?.waitUntil) runtime.waitUntil(task);
+  }
+  return json({ok:true,folio:record.folio,id:record.id,correo_pendiente:data.acepta_correo},201,cors);
+ } catch(error) {
+  if(admin&&storagePaths.length) await admin.storage.from('adjuntos').remove(storagePaths);
+  // No filtrar detalles de Postgres ni secretos al visitante.
+  console.error('submit-request error',error instanceof Error?error.message:'fallo');
+  return json({error:'No se pudo registrar la solicitud. Intenta nuevamente.'},500,cors);
+ }
+});
